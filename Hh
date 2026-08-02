@@ -1,0 +1,461 @@
+-- [[ script นี้ถูกพัฒนาโดยsouk - Safe Edition ]] --
+
+-- 1. ดึง Rayfield UI Library พร้อมระบบกันพัง
+local Success, Rayfield = pcall(function()
+    return loadstring(game:HttpGet('https://raw.githubusercontent.com/shlexware/Rayfield/main/source'))()
+end)
+
+if not Success or not Rayfield then
+    Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+end
+
+-- 2. ดึง Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
+
+-- 3. ตัวแปรตั้งค่าระบบ
+getgenv().LockEnabled = false
+getgenv().FovEnabled = false
+getgenv().FovRadius = 150
+getgenv().EspColorEnabled = false
+getgenv().TracersEnabled = false
+getgenv().FpsStatsEnabled = false
+getgenv().BulletTrackingEnabled = false
+getgenv().CenterCircleEnabled = true
+getgenv().FlyEnabled = false
+getgenv().FlySpeed = 50
+
+local lockedTarget = nil
+
+-- ฟังก์ชันสร้าง Drawing แบบ Safe-Mode (ถ้าตัวรันไม่รองรับ จะไม่ทำให้อย่างอื่นพัง)
+local function safeCreateDrawing(class)
+    local success, obj = pcall(function()
+        return Drawing.new(class)
+    end)
+    return success and obj or nil
+end
+
+local FOVCircle = safeCreateDrawing("Circle")
+if FOVCircle then
+    FOVCircle.Visible = false
+    FOVCircle.Thickness = 2
+    FOVCircle.Color = Color3.fromRGB(255, 255, 255)
+    FOVCircle.Filled = false
+    FOVCircle.Transparency = 0.7
+end
+
+local TargetRing = safeCreateDrawing("Circle")
+if TargetRing then
+    TargetRing.Visible = false
+    TargetRing.Thickness = 2
+    TargetRing.Color = Color3.fromRGB(255, 0, 0)
+    TargetRing.Filled = false
+    TargetRing.Transparency = 0.9
+end
+
+local CenterCircle = safeCreateDrawing("Circle")
+if CenterCircle then
+    CenterCircle.Visible = true
+    CenterCircle.Thickness = 1.5
+    CenterCircle.Color = Color3.fromRGB(255, 255, 255)
+    CenterCircle.Filled = false
+    CenterCircle.Transparency = 0.8
+    CenterCircle.Radius = 6
+end
+
+local FpsText = safeCreateDrawing("Text")
+if FpsText then
+    FpsText.Visible = false
+    FpsText.Size = 19
+    FpsText.Color = Color3.fromRGB(0, 255, 150)
+    FpsText.Position = Vector2.new(25, 45)
+    FpsText.Outline = true
+    FpsText.OutlineColor = Color3.fromRGB(0, 0, 0)
+end
+
+local activeTracers = {}
+local activeDistanceTexts = {}
+
+local function clearESP()
+    for _, line in pairs(activeTracers) do 
+        if line then pcall(function() line:Remove() end) end 
+    end
+    activeTracers = {}
+    for _, text in pairs(activeDistanceTexts) do 
+        if text then pcall(function() text:Remove() end) end 
+    end
+    activeDistanceTexts = {}
+    if TargetRing then TargetRing.Visible = false end
+end
+
+-- 4. ล็อกเป้า
+local function getStrictLockedTarget()
+    local character = LocalPlayer.Character
+    if not character or not character:FindFirstChild("HumanoidRootPart") then return nil end
+    
+    if lockedTarget and lockedTarget.Character then
+        local tChar = lockedTarget.Character
+        local tHum = tChar:FindFirstChild("Humanoid")
+        local tHrp = tChar:FindFirstChild("HumanoidRootPart")
+        if tHum and tHum.Health > 0 and tHrp then return lockedTarget end
+    end
+    
+    local selectedTarget = nil
+    local shortestDist = math.huge
+    local screenCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local tChar = player.Character
+            local tHum = tChar:FindFirstChild("Humanoid")
+            local tHrp = tChar:FindFirstChild("HumanoidRootPart")
+            
+            if tHum and tHum.Health > 0 and tHrp then
+                local screenPoint, onScreen = Camera:WorldToViewportPoint(tHrp.Position)
+                if onScreen then
+                    local screenDist = (screenCenter - Vector2.new(screenPoint.X, screenPoint.Y)).Magnitude
+                    if screenDist <= getgenv().FovRadius and screenDist < shortestDist then
+                        shortestDist = screenDist
+                        selectedTarget = player
+                    end
+                end
+            end
+        end
+    end
+    lockedTarget = selectedTarget
+    return lockedTarget
+end
+
+-- 5. กระสุนติดตาม
+local function handleBulletTracking()
+    if not getgenv().BulletTrackingEnabled then return end
+    local target = getStrictLockedTarget()
+    if target and target.Character and target.Character:FindFirstChild("HumanoidRootPart") then
+        local targetHrp = target.Character.HumanoidRootPart
+        for _, obj in pairs(workspace:GetChildren()) do
+            if obj:IsA("BasePart") and (obj.Name == "Bullet" or obj.Name == "Projectile" or obj.Name == "Fireball" or obj.Name == "Part") then
+                local localHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if localHrp and (obj.Position - localHrp.Position).Magnitude < 35 then
+                    obj.CFrame = CFrame.new(obj.Position, targetHrp.Position)
+                    obj.Velocity = (targetHrp.Position - obj.Position).Unit * 400
+                end
+            end
+        end
+    end
+end
+
+-- 6. ระบบบิน
+local flyConnection = nil
+local function setupFly()
+    if flyConnection then flyConnection:Disconnect() end
+    flyConnection = RunService.RenderStepped:Connect(function()
+        if not getgenv().FlyEnabled then return end
+        local character = LocalPlayer.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        local humanoid = character:FindFirstChild("Humanoid")
+        
+        if hrp and humanoid then
+            humanoid.PlatformStand = true
+            local camera = workspace.CurrentCamera
+            local velocity = Vector3.new(0, 0, 0)
+            local lookVector = camera.CFrame.LookVector
+            local rightVector = camera.CFrame.RightVector
+            
+            if UserInputService:IsKeyDown(Enum.KeyCode.W) then velocity = velocity + (lookVector * getgenv().FlySpeed) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.S) then velocity = velocity - (lookVector * getgenv().FlySpeed) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.A) then velocity = velocity - (rightVector * getgenv().FlySpeed) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.D) then velocity = velocity + (rightVector * getgenv().FlySpeed) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Space) then velocity = velocity + Vector3.new(0, getgenv().FlySpeed, 0) end
+            if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then velocity = velocity - Vector3.new(0, getgenv().FlySpeed, 0) end
+            
+            hrp.Velocity = velocity
+            hrp.CFrame = CFrame.new(hrp.Position, hrp.Position + lookVector)
+        end
+    end)
+end
+
+-- 7. Loop หลัก
+local frameCount = 0
+local lastTick = tick()
+local currentFps = 0
+
+RunService.RenderStepped:Connect(function()
+    if CenterCircle then
+        CenterCircle.Position = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+        CenterCircle.Visible = getgenv().CenterCircleEnabled
+    end
+
+    if FOVCircle then
+        FOVCircle.Position = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+        FOVCircle.Radius = getgenv().FovRadius
+        FOVCircle.Visible = getgenv().FovEnabled
+    end
+    
+    handleBulletTracking()
+    
+    if getgenv().LockEnabled then
+        local target = getStrictLockedTarget()
+        if target and target.Character and target.Character:FindFirstChild("HumanoidRootPart") then
+            local targetHrp = target.Character.HumanoidRootPart
+            Camera.CFrame = CFrame.new(Camera.CFrame.Position, targetHrp.Position)
+            
+            local localChar = LocalPlayer.Character
+            if localChar and localChar:FindFirstChild("HumanoidRootPart") then
+                local localHrp = localChar.HumanoidRootPart
+                local lookAtPos = Vector3.new(targetHrp.Position.X, localHrp.Position.Y, targetHrp.Position.Z)
+                localHrp.CFrame = CFrame.new(localHrp.Position, lookAtPos)
+            end
+            
+            if TargetRing then
+                local screenPos, onScreen = Camera:WorldToViewportPoint(targetHrp.Position)
+                if onScreen then
+                    TargetRing.Position = Vector2.new(screenPos.X, screenPos.Y)
+                    TargetRing.Radius = 35
+                    TargetRing.Visible = true
+                else
+                    TargetRing.Visible = false
+                end
+            end
+        else
+            if TargetRing then TargetRing.Visible = false end
+        end
+    else
+        lockedTarget = nil
+        if TargetRing then TargetRing.Visible = false end
+    end
+    
+    frameCount = frameCount + 1
+    if tick() - lastTick >= 1 then
+        currentFps = frameCount
+        frameCount = 0
+        lastTick = tick()
+    end
+    
+    if FpsText then
+        if getgenv().FpsStatsEnabled then
+            local pingVal = 0
+            pcall(function() pingVal = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue()) end)
+            local hue = (tick() % 3) / 3
+            FpsText.Color = Color3.fromHSV(hue, 0.8, 1)
+            local statusSymbol = currentFps >= 50 and "⚡ [Smooth]" or (currentFps >= 25 and "⚠️ [Moderate]" or "❌ [Lag]")
+            FpsText.Text = string.format("🎮 FPS: %d | 📡 Ping: %d ms | %s", currentFps, pingVal, statusSymbol)
+            FpsText.Visible = true
+        else
+            FpsText.Visible = false
+        end
+    end
+end)
+
+-- ESP Loop
+RunService.Heartbeat:Connect(function()
+    if getgenv().EspColorEnabled then
+        local localChar = LocalPlayer.Character
+        local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
+        
+        for _, player in pairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and player.Character then
+                local char = player.Character
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                
+                for _, part in pairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                        part.Color = Color3.fromRGB(255, 0, 0)
+                        part.Material = Enum.Material.Neon
+                    end
+                end
+                
+                if hrp and localHrp then
+                    local distance = math.floor((localHrp.Position - hrp.Position).Magnitude)
+                    local screenPos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+                    
+                    if getgenv().TracersEnabled then
+                        if not activeTracers[player] then
+                            activeTracers[player] = safeCreateDrawing("Line")
+                            if activeTracers[player] then
+                                activeTracers[player].Thickness = 1.5
+                                activeTracers[player].Color = Color3.fromRGB(255, 0, 0)
+                                activeTracers[player].Transparency = 0.8
+                            end
+                        end
+                        if activeTracers[player] then
+                            if onScreen then
+                                activeTracers[player].Visible = true
+                                activeTracers[player].From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+                                activeTracers[player].To = Vector2.new(screenPos.X, screenPos.Y)
+                            else
+                                activeTracers[player].Visible = false
+                            end
+                        end
+                    else
+                        if activeTracers[player] then activeTracers[player].Visible = false end
+                    end
+                    
+                    if not activeDistanceTexts[player] then
+                        activeDistanceTexts[player] = safeCreateDrawing("Text")
+                        if activeDistanceTexts[player] then
+                            activeDistanceTexts[player].Size = 14
+                            activeDistanceTexts[player].Color = Color3.fromRGB(255, 255, 255)
+                            activeDistanceTexts[player].Center = true
+                            activeDistanceTexts[player].Outline = true
+                        end
+                    end
+                    if activeDistanceTexts[player] then
+                        if onScreen then
+                            activeDistanceTexts[player].Visible = true
+                            activeDistanceTexts[player].Position = Vector2.new(screenPos.X, screenPos.Y + 25)
+                            activeDistanceTexts[player].Text = "[" .. distance .. "m]"
+                        else
+                            activeDistanceTexts[player].Visible = false
+                        end
+                    end
+                end
+            end
+        end
+    else
+        clearESP()
+    end
+end)
+
+-- 8. หน้าต่าง UI
+local Window = Rayfield:CreateWindow({
+   Name = "script นี้ถูกพัฒนาโดยsouk",
+   LoadingTitle = "กำลังโหลดระบบ...",
+   LoadingSubtitle = "by souk",
+   ConfigurationSaving = { Enabled = false },
+   Discord = { Enabled = false },
+   KeySystem = false
+})
+
+local MainTab = Window:CreateTab("Main Hub", 4483362458)
+local InfoTab = Window:CreateTab("User Info", 4483362458)
+local InboxTab = Window:CreateTab("Inbox 📬", 4483362458)
+
+MainTab:CreateSection("🔒 Lock & Combat System")
+MainTab:CreateToggle({
+   Name = "ล็อกเป้าแน่นสุดๆ ที่ตัว (Hard Body Lock)",
+   CurrentValue = false,
+   Flag = "LockToggle",
+   Callback = function(Value)
+      getgenv().LockEnabled = Value
+      if not Value then lockedTarget = nil end
+   end,
+})
+
+MainTab:CreateToggle({
+   Name = "กระสุนติดตามตัว (Bullet Tracking)",
+   CurrentValue = false,
+   Flag = "BulletToggle",
+   Callback = function(Value) getgenv().BulletTrackingEnabled = Value end,
+})
+
+MainTab:CreateSection("🕊️ Movement & Fly System")
+MainTab:CreateToggle({
+   Name = "เปิดระบบบิน (Fly Mode)",
+   CurrentValue = false,
+   Flag = "FlyToggle",
+   Callback = function(Value)
+      getgenv().FlyEnabled = Value
+      if Value then setupFly()
+      else
+         local char = LocalPlayer.Character
+         if char and char:FindFirstChild("Humanoid") then char.Humanoid.PlatformStand = false end
+      end
+   end,
+})
+
+MainTab:CreateSlider({
+   Name = "ปรับความเร็วในการบิน (Fly Speed)",
+   Range = {20, 200},
+   Increment = 5,
+   Suffix = "spd",
+   CurrentValue = 50,
+   Flag = "FlySpeedSlider",
+   Callback = function(Value) getgenv().FlySpeed = Value end,
+})
+
+MainTab:CreateSection("⚡ Performance Booster (ภาพกาก)")
+MainTab:CreateButton({
+   Name = "📉 ปรับภาพกาก ดัน FPS พุ่ง (Potato Graphics)",
+   Callback = function()
+      Lighting.GlobalShadows = false
+      Lighting.FogEnd = 9e9
+      for _, v in pairs(Lighting:GetChildren()) do
+          if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("Sky") then v:Destroy() end
+      end
+      for _, obj in pairs(workspace:GetDescendants()) do
+          if obj:IsA("BasePart") then
+              obj.Material = Enum.Material.SmoothPlastic
+              obj.Reflectance = 0
+          elseif obj:IsA("Decal") or obj:IsA("Texture") then obj:Destroy()
+          elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") then obj.Enabled = false end
+      end
+      Rayfield:Notify({ Title = "สำเร็จ!", Content = "ปรับภาพกากเพิ่ม FPS แล้ว", Duration = 3 })
+   end,
+})
+
+MainTab:CreateToggle({
+   Name = "🌈 แสดงตัวเลข FPS & Ping สายรุ้งบนจอ",
+   CurrentValue = false,
+   Flag = "FpsToggle",
+   Callback = function(Value) getgenv().FpsStatsEnabled = Value end,
+})
+
+MainTab:CreateSection("👁️ Visual & Display")
+MainTab:CreateToggle({
+   Name = "แสดงวงกลมสีขาวตรงกลางจอ (Center Crosshair)",
+   CurrentValue = true,
+   Flag = "CenterCircleToggle",
+   Callback = function(Value) getgenv().CenterCircleEnabled = Value end,
+})
+
+MainTab:CreateToggle({
+   Name = "แสดงวง FOV บนหน้าจอ",
+   CurrentValue = false,
+   Flag = "FovToggle",
+   Callback = function(Value) getgenv().FovEnabled = Value end,
+})
+
+MainTab:CreateSlider({
+   Name = "ปรับขนาดวง FOV (Radius)",
+   Range = {50, 400},
+   Increment = 5,
+   Suffix = "px",
+   CurrentValue = 150,
+   Flag = "FovSlider",
+   Callback = function(Value) getgenv().FovRadius = Value end,
+})
+
+MainTab:CreateSection("🔴 ESP & Tracers")
+MainTab:CreateToggle({
+   Name = "ผู้เล่นอื่นเป็นสีแดง + วงแหวนเป้าหมาย",
+   CurrentValue = false,
+   Flag = "EspToggle",
+   Callback = function(Value)
+      getgenv().EspColorEnabled = Value
+      if not Value then clearESP() end
+   end,
+})
+
+MainTab:CreateToggle({
+   Name = "เปิดเส้น Tracer หาผู้เล่น",
+   CurrentValue = false,
+   Flag = "TracerToggle",
+   Callback = function(Value) getgenv().TracersEnabled = Value end,
+})
+
+-- Info & Inbox Tabs
+InfoTab:CreateSection("📋 My Profile Info")
+InfoTab:CreateLabel("ชื่อผู้ใช้: " .. LocalPlayer.Name)
+InfoTab:CreateLabel("ชื่อที่แสดง: " .. LocalPlayer.DisplayName)
+InfoTab:CreateLabel("User ID: " .. tostring(LocalPlayer.UserId))
+
+InboxTab:CreateSection("📬 กล่องข้อความ (Inbox & Announcements)")
+InboxTab:CreateLabel("📩 ข้อความล่าสุด: ยินดีต้อนรับเข้าสู่ script นี้ถูกพัฒนาโดยsouk")
+
+Rayfield:Notify({ Title = "script นี้ถูกพัฒนาโดยsouk", Content = "โหลดสคริปต์ Safe-Mode เรียบร้อยแล้ว!", Duration = 3 })
